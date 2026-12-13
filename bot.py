@@ -42,7 +42,7 @@ _start_time = time.time()  # process start — used for uptime / health check
 # ==========================
 CONFIG_FILE = "config.json"
 DEFAULT_CONFIG = {
-    "bot_token": "8698118717:AAEu-wE79_MKaAi5iH0QLlsE1ZlIf7I7cS8",
+    "bot_token": "8695687684:AAEOaM0w0tmwvtbupmXViz1bMEf2yvoL6Dc",
     "admin_ids": [5550493320, 576819773],
     "gmail_list": [],
     "imap_passwords": {},    "force_join": {"enabled": False, "channels": []},
@@ -50,7 +50,7 @@ DEFAULT_CONFIG = {
     "otp_group": {"enabled": True, "link": "https://t.me/Gmail_otp_botx"},
     "group_bot": {
         "enabled": True,
-        "token": "8698118717:AAEu-wE79_MKaAi5iH0QLlsE1ZlIf7I7cS8",
+        "token": "8695687684:AAEOaM0w0tmwvtbupmXViz1bMEf2yvoL6Dc",
         "group_id": "-1003939455952",
         "send_all_mail": True
     },
@@ -929,6 +929,47 @@ PENDING_FILE  = "pending.json"
 _pending      = {}                # in-memory store — zero disk hit per request
 _pending_lock = threading.Lock()
 
+# ==========================
+# MEDIA GROUP BUFFER  (album broadcast support)
+# ==========================
+_media_group_buffer = {}   # media_group_id -> {admin_id, chat_id, msg_ids, pmid, timer}
+_mg_lock = threading.Lock()
+
+def _finalize_media_group(mg_id):
+    """Timer callback: media group ের সব photo collect হলে broadcast confirm এ পাঠায়।"""
+    with _mg_lock:
+        data = _media_group_buffer.pop(mg_id, None)
+    if not data:
+        return
+    admin_id     = data["admin_id"]
+    orig_chat_id = data["chat_id"]
+    msg_ids      = sorted(data["msg_ids"])   # ascending order
+    pmid         = data["pmid"]
+
+    extra_data = {"orig_chat_id": orig_chat_id, "orig_msg_ids": msg_ids}
+    set_pending(admin_id, "broadcast_confirm", pmid, extra=extra_data)
+
+    confirm_markup = {"inline_keyboard": [[
+        {"text": "✅ Send",   "callback_data": "bc_confirm"},
+        {"text": "❌ Cancel", "callback_data": "bc_cancel"}
+    ]]}
+
+    # Preview: forward all photos so admin sees exactly what users will get
+    r = api("forwardMessages", {
+        "chat_id":      admin_id,
+        "from_chat_id": orig_chat_id,
+        "message_ids":  msg_ids
+    })
+    count = len(msg_ids)
+    if r.get("ok"):
+        send_msg(admin_id,
+                 f"⬆️ উপরে preview ({count}টি photo)। এটাই সব user কে পাঠানো হবে।",
+                 markup=confirm_markup)
+    else:
+        send_msg(admin_id,
+                 f"✅ {count}টি photo পেয়েছি। সব user কে পাঠাবেন?",
+                 markup=confirm_markup)
+
 def _load_pending_from_file():
     """Startup: restore pending state from disk."""
     global _pending
@@ -1108,19 +1149,48 @@ def process_pending(chat_id, text, msg=None):
         admin_panel(chat_id)
 
     elif action == "broadcast_msg":
-        photo = None
-        if msg and "photo" in msg and msg["photo"]:
-            photo = msg["photo"][-1]["file_id"]
-            content_text = (msg.get("caption") or "").strip()
-        else:
-            content_text = text.strip()
+        orig_msg_id  = msg.get("message_id") if msg else None
+        orig_chat_id = msg.get("chat", {}).get("id") if msg else None
+        mg_id        = msg.get("media_group_id") if msg else None  # album detection
 
-        if not photo and not content_text:
+        has_content = bool(
+            (msg and msg.get("text"))     or
+            (msg and msg.get("photo"))    or
+            (msg and msg.get("sticker"))  or
+            (msg and msg.get("video"))    or
+            (msg and msg.get("document")) or
+            (msg and msg.get("animation"))
+        )
+
+        if not has_content:
             send_msg(chat_id, "❌ Broadcast করার জন্য text অথবা image পাঠান।")
             admin_panel(chat_id)
             return True
 
-        extra_data = {"photo": photo, "text": content_text}
+        # ── Media group (album): collect all photos before confirming ──
+        if mg_id:
+            with _mg_lock:
+                if mg_id in _media_group_buffer:
+                    # Cancel existing timer, add new message_id
+                    _media_group_buffer[mg_id]["timer"].cancel()
+                    _media_group_buffer[mg_id]["msg_ids"].append(orig_msg_id)
+                else:
+                    _media_group_buffer[mg_id] = {
+                        "admin_id": chat_id,
+                        "chat_id":  orig_chat_id,
+                        "msg_ids":  [orig_msg_id],
+                        "pmid":     pmid
+                    }
+                # Re-arm 2-second timer (resets every time a new photo arrives)
+                t = threading.Timer(2.0, _finalize_media_group, args=[mg_id])
+                _media_group_buffer[mg_id]["timer"] = t
+                t.start()
+            # Re-set pending so the next photo in the album is also captured
+            set_pending(chat_id, "broadcast_msg", pmid)
+            return True
+
+        # ── Single message (text / single photo / sticker / etc.) ──
+        extra_data = {"orig_chat_id": orig_chat_id, "orig_msg_id": orig_msg_id}
         set_pending(chat_id, "broadcast_confirm", pmid, extra=extra_data)
 
         confirm_markup = {"inline_keyboard": [[
@@ -1128,15 +1198,18 @@ def process_pending(chat_id, text, msg=None):
             {"text": "❌ Cancel", "callback_data": "bc_cancel"}
         ]]}
 
-        if photo:
-            preview_caption = f"আপনি কি এই photo broadcast করতে চান?\n\n<b>Caption:</b>\n{content_text}" if content_text else "আপনি কি এই photo broadcast করতে চান?"
-            send_photo(chat_id, photo, caption=preview_caption, markup=confirm_markup)
+        # Preview: forward the exact message so admin sees it exactly as users will
+        r = api("forwardMessage", {
+            "chat_id":      chat_id,
+            "from_chat_id": orig_chat_id,
+            "message_id":   orig_msg_id
+        })
+        if r.get("ok"):
+            send_msg(chat_id, "⬆️ উপরে preview। এটাই সব user কে পাঠানো হবে।",
+                     markup=confirm_markup)
         else:
-            send_msg(
-                chat_id,
-                f"আপনি কি এই message broadcast করতে চান?\n\n<blockquote>{content_text}</blockquote>",
-                markup=confirm_markup
-            )
+            send_msg(chat_id, "✅ Message পেয়েছি। সব user কে পাঠাবেন?",
+                     markup=confirm_markup)
         return True
 
     elif action == "block":
@@ -1222,29 +1295,47 @@ def process_pending(chat_id, text, msg=None):
     return True
 
 def do_broadcast(admin_id, message_data):
-    """সব user কে broadcast করে result দেখায়"""
+    """সব user কে broadcast করে — single message বা media group (album) উভয়ই সাপোর্ট করে"""
     users = get_all_users()
     ok = fail = 0
 
-    photo = None
-    text = ""
+    orig_chat_id = None
+    orig_msg_id  = None   # single message
+    orig_msg_ids = None   # media group (album)
+
     if isinstance(message_data, dict):
-        photo = message_data.get("photo")
-        text = message_data.get("text", "")
-    else:
-        text = str(message_data)
+        orig_chat_id = message_data.get("orig_chat_id")
+        orig_msg_id  = message_data.get("orig_msg_id")   # single
+        orig_msg_ids = message_data.get("orig_msg_ids")  # album
+
+    if not orig_chat_id or (not orig_msg_id and not orig_msg_ids):
+        send_msg(admin_id, "❌ Original message পাওয়া যায়নি।")
+        return
+
+    is_album = bool(orig_msg_ids and len(orig_msg_ids) > 1)
 
     for u in users:
         try:
             cid = int(u["chat_id"])
-            if photo:
-                caption = f"📢 <b>Admin Notice:</b>\n\n{text}" if text else "📢 <b>Admin Notice</b>"
-                send_photo(cid, photo, caption=caption)
+            if is_album:
+                # copyMessages: exact album copy — all photos together, order preserved
+                api("copyMessages", {
+                    "chat_id":      cid,
+                    "from_chat_id": orig_chat_id,
+                    "message_ids":  orig_msg_ids
+                })
             else:
-                send_msg(cid, f"📢 <b>Admin Notice:</b>\n\n{text}")
+                # copyMessage: single message — preserves all entities including premium emoji
+                mid = orig_msg_ids[0] if orig_msg_ids else orig_msg_id
+                api("copyMessage", {
+                    "chat_id":      cid,
+                    "from_chat_id": orig_chat_id,
+                    "message_id":   mid
+                })
             ok += 1
             time.sleep(0.05)
-        except: fail += 1
+        except:
+            fail += 1
     send_msg(admin_id, f"📢 Broadcast শেষ!\n\n✅ {ok}\n❌ {fail}")
 
 # ==========================
